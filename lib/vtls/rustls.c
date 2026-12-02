@@ -29,9 +29,11 @@
 
 #include <rustls.h>
 
+#ifdef HAVE_DIRENT_H
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
+#endif
 
 #include "curlx/win32-fopen.h"
 #include "curlx/strerr.h"
@@ -427,6 +429,7 @@ static CURLcode init_config_builder_verifier_path(
   struct rustls_root_cert_store_builder *roots_builder,
   const char *capath)
 {
+#ifdef HAVE_DIRENT_H
   DIR *dir = opendir(capath);
   struct dirent *entry;
   CURLcode result = CURLE_OK;
@@ -462,22 +465,6 @@ static CURLcode init_config_builder_verifier_path(
     if(!S_ISREG(st.st_mode)) {
       curl_free(filename);
       continue;
-    }
-
-    /* OpenSSL hash directories store CRLs as hash.rN. They are not roots. */
-    if(strlen(name) >= 10 && name[8] == '.' && name[9] == 'r' &&
-       ISXDIGIT(name[0]) && ISXDIGIT(name[1]) && ISXDIGIT(name[2]) &&
-       ISXDIGIT(name[3]) && ISXDIGIT(name[4]) && ISXDIGIT(name[5]) &&
-       ISXDIGIT(name[6]) && ISXDIGIT(name[7])) {
-      const char *suffix = name + 10;
-      if(*suffix) {
-        while(*suffix && ISDIGIT(*suffix))
-          ++suffix;
-        if(!*suffix) {
-          curl_free(filename);
-          continue;
-        }
-      }
     }
 
     {
@@ -532,9 +519,12 @@ static CURLcode init_config_builder_verifier_path(
         else
           rr = RUSTLS_RESULT_PANIC;
       }
-      if(!result && rr != RUSTLS_RESULT_OK &&
-         !rustls_result_is_cert_error(rr))
-        result = CURLE_OUT_OF_MEMORY;
+      if(!result && rr == RUSTLS_RESULT_CERTIFICATE_PARSE_ERROR)
+        rr = RUSTLS_RESULT_OK;
+      if(!result && rr != RUSTLS_RESULT_OK) {
+        rustls_failf(data, rr, "rustls: failed to add CA certificate");
+        result = map_error(rr);
+      }
       curl_free(b64);
       curlx_dyn_free(&contents);
     }
@@ -546,6 +536,12 @@ static CURLcode init_config_builder_verifier_path(
 
   closedir(dir);
   return result;
+#else
+  (void)data;
+  (void)roots_builder;
+  (void)capath;
+  return CURLE_NOT_BUILT_IN;
+#endif
 }
 
 static void
@@ -1594,7 +1590,9 @@ static void cr_cleanup(void)
 const struct Curl_ssl Curl_ssl_rustls = {
   { CURLSSLBACKEND_RUSTLS, "rustls" },
   SSLSUPP_CAINFO_BLOB |            /* supports */
+#ifdef HAVE_DIRENT_H
   SSLSUPP_CA_PATH |
+#endif
   SSLSUPP_HTTPS_PROXY |
   SSLSUPP_CIPHER_LIST |
   SSLSUPP_TLS13_CIPHERSUITES |
