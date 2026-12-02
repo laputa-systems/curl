@@ -29,8 +29,13 @@
 
 #include <rustls.h>
 
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+
 #include "curlx/win32-fopen.h"
 #include "curlx/strerr.h"
+#include "curlx/base64.h"
 #include "urldata.h"
 #include "curl_trc.h"
 #include "vdns/cf-dns.h"
@@ -41,9 +46,6 @@
 #include "vtls/keylog.h"
 #include "vtls/cipher_suite.h"
 #include "vtls/x509asn1.h"
-#ifdef USE_ECH
-#include "curlx/base64.h"
-#endif
 
 #if EAGAIN != EWOULDBLOCK
 #define RAW_EAGAIN(e) ((e) == EWOULDBLOCK || (e) == EAGAIN)
@@ -419,6 +421,133 @@ static int read_file_into(const char *filename, struct dynbuf *out)
   return curlx_fclose(f) == 0;
 }
 
+/* Load regular PEM or DER certificate files from a CAPATH directory. */
+static CURLcode init_config_builder_verifier_path(
+  struct Curl_easy *data,
+  struct rustls_root_cert_store_builder *roots_builder,
+  const char *capath)
+{
+  DIR *dir = opendir(capath);
+  struct dirent *entry;
+  CURLcode result = CURLE_OK;
+
+  if(!dir) {
+    char errbuf[STRERROR_LEN];
+    failf(data, "rustls: failed to open CA certificate path %s: %s", capath,
+          curlx_strerror(errno, errbuf, sizeof(errbuf)));
+    return CURLE_SSL_CACERT_BADFILE;
+  }
+
+  while((entry = readdir(dir))) {
+    const char *name = entry->d_name;
+    char *filename;
+    struct stat st;
+
+    filename = curl_maprintf("%s/%s", capath, name);
+    if(!filename) {
+      result = CURLE_OUT_OF_MEMORY;
+      break;
+    }
+    if(stat(filename, &st)) {
+      int err = errno;
+      char errbuf[STRERROR_LEN];
+      curl_free(filename);
+      if(err == ENOENT)
+        continue; /* dangling symlink */
+      failf(data, "rustls: failed to inspect CA certificate path entry: %s",
+            curlx_strerror(err, errbuf, sizeof(errbuf)));
+      result = CURLE_SSL_CACERT_BADFILE;
+      break;
+    }
+    if(!S_ISREG(st.st_mode)) {
+      curl_free(filename);
+      continue;
+    }
+
+    /* OpenSSL hash directories store CRLs as hash.rN. They are not roots. */
+    if(strlen(name) >= 10 && name[8] == '.' && name[9] == 'r' &&
+       ISXDIGIT(name[0]) && ISXDIGIT(name[1]) && ISXDIGIT(name[2]) &&
+       ISXDIGIT(name[3]) && ISXDIGIT(name[4]) && ISXDIGIT(name[5]) &&
+       ISXDIGIT(name[6]) && ISXDIGIT(name[7])) {
+      const char *suffix = name + 10;
+      if(*suffix) {
+        while(*suffix && ISDIGIT(*suffix))
+          ++suffix;
+        if(!*suffix) {
+          curl_free(filename);
+          continue;
+        }
+      }
+    }
+
+    {
+      struct dynbuf contents;
+      struct dynbuf pem;
+      char *b64 = NULL;
+      size_t b64len = 0;
+      const char marker[] = "-----BEGIN CERTIFICATE-----";
+      size_t i;
+      bool is_pem = FALSE;
+      rustls_result rr = RUSTLS_RESULT_OK;
+
+      curlx_dyn_init(&contents, CURL_MAX_BASE64_INPUT);
+      if(!read_file_into(filename, &contents)) {
+        curl_free(filename);
+        curlx_dyn_free(&contents);
+        continue;
+      }
+      for(i = 0; i + sizeof(marker) - 1 <= curlx_dyn_len(&contents); ++i) {
+        if(!memcmp(curlx_dyn_ptr(&contents) + i, marker,
+                   sizeof(marker) - 1)) {
+          is_pem = TRUE;
+          break;
+        }
+      }
+      if(is_pem) {
+        rr = rustls_root_cert_store_builder_add_pem(
+          roots_builder, curlx_dyn_uptr(&contents),
+          curlx_dyn_len(&contents), 0);
+      }
+      else {
+        result = curlx_base64_encode(curlx_dyn_uptr(&contents),
+                                     curlx_dyn_len(&contents),
+                                     &b64, &b64len);
+        if(!result) {
+          curlx_dyn_init(&pem, CURL_MAX_BASE64_INPUT);
+          result = curlx_dyn_add(&pem, marker);
+          if(!result)
+            result = curlx_dyn_add(&pem, "\n");
+          if(!result)
+            result = curlx_dyn_addn(&pem, b64, b64len);
+          if(!result)
+            result = curlx_dyn_add(&pem,
+                                   "\n-----END CERTIFICATE-----\n");
+          if(!result) {
+            rr = rustls_root_cert_store_builder_add_pem(
+              roots_builder, curlx_dyn_uptr(&pem),
+              curlx_dyn_len(&pem), 0);
+          }
+          curlx_dyn_free(&pem);
+        }
+        else
+          rr = RUSTLS_RESULT_PANIC;
+      }
+      if(!result && rr != RUSTLS_RESULT_OK &&
+         !rustls_result_is_cert_error(rr))
+        result = CURLE_OUT_OF_MEMORY;
+      curl_free(b64);
+      curlx_dyn_free(&contents);
+    }
+    curl_free(filename);
+    /* Parse errors are accumulated by mbedTLS and ignored by curl. */
+    if(result)
+      break;
+  }
+
+  closedir(dir);
+  return result;
+}
+
 static void
 cr_get_selected_ciphers(struct Curl_easy *data,
                         const char *ciphers12,
@@ -746,6 +875,13 @@ init_config_builder_verifier(struct Curl_easy *data,
       result = CURLE_SSL_CACERT_BADFILE;
       goto cleanup;
     }
+  }
+
+  if(conn_config->CApath) {
+    result = init_config_builder_verifier_path(data, roots_builder,
+                                               conn_config->CApath);
+    if(result != CURLE_OK)
+      goto cleanup;
   }
 
   rr = rustls_root_cert_store_builder_build(roots_builder, &roots);
@@ -1089,7 +1225,7 @@ static CURLcode cr_init_backend(struct Curl_cfilter *cf,
       return result;
     }
   }
-  else if(ca_info_blob || ssl_cafile) {
+  else if(ca_info_blob || ssl_cafile || conn_config->CApath) {
     result = init_config_builder_verifier(data,
                                           config_builder,
                                           conn_config,
@@ -1458,6 +1594,7 @@ static void cr_cleanup(void)
 const struct Curl_ssl Curl_ssl_rustls = {
   { CURLSSLBACKEND_RUSTLS, "rustls" },
   SSLSUPP_CAINFO_BLOB |            /* supports */
+  SSLSUPP_CA_PATH |
   SSLSUPP_HTTPS_PROXY |
   SSLSUPP_CIPHER_LIST |
   SSLSUPP_TLS13_CIPHERSUITES |
