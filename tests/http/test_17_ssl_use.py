@@ -26,6 +26,8 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 from typing import ClassVar, Dict, List
 
@@ -585,16 +587,24 @@ class TestSSLUse:
 
     @pytest.mark.skipif(condition=not Env.have_openssl(), reason="needs openssl command")
     def test_17_21_capath_valid(self, env: Env, httpd):
-        if env.curl_uses_lib('rustls-ffi'):
-            pytest.skip('rustls does not support CURLOPT_CAPATH')
         proto = 'http/1.1'
         curl = CurlClient(env=env)
         url = f'https://{env.authority_for(env.domain1, proto)}/curltest/sslinfo'
-        r = curl.http_get(url=url, alpn_proto=proto, extra_args=[
-            '--capath', env.ca.hashdir
-        ])
-        assert r.exit_code == 0, f'{r.dump_logs()}'
-        assert r.json['HTTPS'] == 'on', f'{r.json}'
+        malformed = os.path.join(env.ca.hashdir, 'ffffffff.999')
+        malformed_pem = os.path.join(env.ca.hashdir, 'ffffffff.998')
+        with open(malformed, 'x') as f:
+            f.write('not a certificate')
+        with open(malformed_pem, 'x') as f:
+            f.write('-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n')
+        try:
+            r = curl.http_get(url=url, alpn_proto=proto, extra_args=[
+                '--capath', env.ca.hashdir
+            ])
+            assert r.exit_code == 0, f'{r.dump_logs()}'
+            assert r.json['HTTPS'] == 'on', f'{r.json}'
+        finally:
+            os.unlink(malformed)
+            os.unlink(malformed_pem)
 
     @pytest.mark.skipif(condition=not Env.have_openssl(), reason="needs openssl command")
     def test_17_22_capath_invalid(self, env: Env, httpd):
@@ -608,6 +618,41 @@ class TestSSLUse:
         ])
         # CURLE_PEER_FAILED_VERIFICATION or CURLE_SSL_CACERT_BADFILE
         assert r.exit_code in [60, 77], f'{r.dump_logs()}'
+
+    @pytest.mark.skipif(condition=not Env.have_openssl(), reason="needs openssl command")
+    def test_17_24_capath_r_filename_is_parsed_as_certificate(self, env: Env, httpd):
+        proto = 'http/1.1'
+        curl = CurlClient(env=env)
+        url = f'https://{env.authority_for(env.domain1, proto)}/curltest/sslinfo'
+        capath = os.path.join(env.gen_dir, 'ca/r-entry')
+        os.makedirs(capath, exist_ok=True)
+        shutil.copyfile(env.ca.cert_file, os.path.join(capath, 'ffffffff.r0'))
+        r = curl.http_get(url=url, alpn_proto=proto, extra_args=[
+            '--capath', capath
+        ])
+        assert r.exit_code == 0, f'{r.dump_logs()}'
+
+    @pytest.mark.skipif(condition=not Env.have_openssl(), reason="needs openssl command")
+    @pytest.mark.parametrize('der', [False, True])
+    def test_17_25_capath_unhashed_certificate_file(self, env: Env, httpd, der):
+        proto = 'http/1.1'
+        curl = CurlClient(env=env)
+        url = f'https://{env.authority_for(env.domain1, proto)}/curltest/sslinfo'
+        capath = os.path.join(env.gen_dir, 'ca/unhashed')
+        os.makedirs(capath, exist_ok=True)
+        certfile = os.path.join(capath, 'private-ca.der' if der else 'private-ca.pem')
+        if der:
+            subprocess.run([
+                'openssl', 'x509', '-in', env.ca.cert_file,
+                '-outform', 'DER', '-out', certfile
+            ], check=True)
+        else:
+            shutil.copyfile(env.ca.cert_file, certfile)
+        r = curl.http_get(url=url, alpn_proto=proto, extra_args=[
+            '--capath', capath
+        ])
+        assert r.exit_code == 0, f'{r.dump_logs()}'
+        assert r.json['HTTPS'] == 'on', f'{r.json}'
 
     @pytest.mark.parametrize("proto", Env.http_protos())
     def test_17_23_embedded_zero(self, env: Env, proto, httpd, nghttpx):
