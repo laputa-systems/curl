@@ -389,16 +389,20 @@ static CURLcode ssl_setopts(struct OperationConfig *config, CURL *curl)
 
   if(config->pinnedpubkey) {
     MY_SETOPT_STR(curl, CURLOPT_PINNEDPUBLICKEY, config->pinnedpubkey);
-    if(result)
-      warnf("ignoring %s, not supported by libcurl with %s",
-            "--pinnedpubkey", ssl_backend());
+    if(result) {
+      errorf("%s is not supported by libcurl with %s",
+             "--pinnedpubkey", ssl_backend());
+      return CURLE_FAILED_INIT;
+    }
   }
   if(config->proxy_pinnedpubkey) {
     MY_SETOPT_STR(curl, CURLOPT_PROXY_PINNEDPUBLICKEY,
                   config->proxy_pinnedpubkey);
-    if(result)
-      warnf("ignoring %s, not supported by libcurl with %s",
-            "--proxy-pinnedpubkey", ssl_backend());
+    if(result) {
+      errorf("%s is not supported by libcurl with %s",
+             "--proxy-pinnedpubkey", ssl_backend());
+      return CURLE_FAILED_INIT;
+    }
   }
 
   if(config->ssl_ec_curves)

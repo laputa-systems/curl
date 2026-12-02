@@ -79,6 +79,51 @@ static CURLcode map_error(const rustls_result r)
   }
 }
 
+#if defined(RUSTLS_FFI_GRAVIOLA_SHA256) && RUSTLS_FFI_GRAVIOLA_SHA256
+static CURLcode cr_sha256sum(const unsigned char *input, size_t inputlen,
+                            unsigned char *output, size_t outputlen)
+{
+  return rustls_graviola_sha256(input, inputlen, output, outputlen) ==
+    RUSTLS_RESULT_OK ? CURLE_OK : CURLE_BAD_FUNCTION_ARGUMENT;
+}
+
+static CURLcode cr_verify_pinned(struct Curl_cfilter *cf,
+                                 struct Curl_easy *data,
+                                 const struct rustls_connection *rconn)
+{
+  const struct ssl_filter_config *config = Curl_ssl_cf_get_filter_config(cf);
+  const rustls_certificate *cert;
+  const unsigned char *der;
+  size_t derlen;
+  struct Curl_X509certificate parsed;
+  const struct Curl_asn1Element *pubkey;
+  CURLcode result;
+
+  if(!config->pinned_key)
+    return CURLE_OK;
+
+  cert = rustls_connection_get_peer_certificate(rconn, 0);
+  if(!cert || rustls_certificate_get_der(cert, &der, &derlen) !=
+     RUSTLS_RESULT_OK || !der || !derlen ||
+     Curl_parseX509(&parsed, der, der + derlen)) {
+    failf(data, "SSL: failed retrieving public key from server certificate");
+    return CURLE_SSL_PINNEDPUBKEYNOTMATCH;
+  }
+
+  pubkey = &parsed.subjectPublicKeyInfo;
+  if(!pubkey->header || pubkey->end <= pubkey->header) {
+    failf(data, "SSL: failed retrieving public key from server certificate");
+    return CURLE_SSL_PINNEDPUBKEYNOTMATCH;
+  }
+
+  result = Curl_pin_peer_pubkey(data, config->pinned_key, pubkey->header,
+                               (size_t)(pubkey->end - pubkey->header));
+  if(result)
+    failf(data, "SSL: public key does not match pinned public key");
+  return result;
+}
+#endif
+
 static void rustls_failf(struct Curl_easy *data, const rustls_result rr,
                          const char *msg)
 {
@@ -1363,6 +1408,11 @@ static CURLcode cr_connect(struct Curl_cfilter *cf, struct Curl_easy *data,
         return tmperr;
       }
       /* REALLY Done with the handshake. */
+#if defined(RUSTLS_FFI_GRAVIOLA_SHA256) && RUSTLS_FFI_GRAVIOLA_SHA256
+      result = cr_verify_pinned(cf, data, rconn);
+      if(result)
+        return result;
+#endif
       {
 #ifdef CURLVERBOSE
         const uint16_t proto = rustls_connection_get_protocol_version(rconn);
@@ -1594,6 +1644,9 @@ const struct Curl_ssl Curl_ssl_rustls = {
   SSLSUPP_CA_PATH |
 #endif
   SSLSUPP_HTTPS_PROXY |
+#if defined(RUSTLS_FFI_GRAVIOLA_SHA256) && RUSTLS_FFI_GRAVIOLA_SHA256
+  SSLSUPP_PINNEDPUBKEY |
+#endif
   SSLSUPP_CIPHER_LIST |
   SSLSUPP_TLS13_CIPHERSUITES |
   SSLSUPP_CERTINFO |
@@ -1616,7 +1669,11 @@ const struct Curl_ssl Curl_ssl_rustls = {
   NULL,                            /* set_engine */
   NULL,                            /* set_engine_default */
   NULL,                            /* engines_list */
+#if defined(RUSTLS_FFI_GRAVIOLA_SHA256) && RUSTLS_FFI_GRAVIOLA_SHA256
+  cr_sha256sum,                    /* sha256sum */
+#else
   NULL,                            /* sha256sum */
+#endif
   cr_recv,                         /* recv decrypted data */
   cr_send,                         /* send data to encrypt */
   NULL,                            /* get_channel_binding */

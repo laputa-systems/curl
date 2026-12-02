@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import ClassVar, Dict, List
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from testenv import CurlClient, Env, LocalClient
 
 log = logging.getLogger(__name__)
@@ -554,8 +555,6 @@ class TestSSLUse:
 
     @pytest.mark.parametrize("proto", Env.http_protos())
     def test_17_19_wrong_pin(self, env: Env, proto, httpd, nghttpx):
-        if env.curl_uses_lib('rustls-ffi'):
-            pytest.skip('TLS backend ignores --pinnedpubkey')
         curl = CurlClient(env=env)
         url = f'https://{env.authority_for(env.domain1, proto)}/curltest/sslinfo'
         r = curl.http_get(url=url, alpn_proto=proto, extra_args=[
@@ -575,6 +574,48 @@ class TestSSLUse:
         ])
         # expect NOT_IMPLEMENTED or OK
         assert r.exit_code in [0, 2], f'{r.dump_logs()}'
+
+    @pytest.mark.parametrize('encoding', [serialization.Encoding.DER,
+                                         serialization.Encoding.PEM])
+    def test_17_20a_pin_file_and_insecure(self, env: Env, httpd, tmp_path, encoding):
+        creds = env.get_credentials(env.domain1)
+        assert creds
+        pubkey = creds.certificate.public_key().public_bytes(
+            encoding, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        good = tmp_path / 'good.der'
+        bad = tmp_path / 'bad.der'
+        good.write_bytes(pubkey)
+        bad.write_bytes(b'not a public key')
+        url = f'https://{env.authority_for(env.domain1, "http/1.1")}/curltest/sslinfo'
+        curl = CurlClient(env=env)
+        matched = curl.http_get(url=url, alpn_proto='http/1.1', extra_args=[
+            '--insecure', '--pinnedpubkey', str(good)
+        ])
+        if matched.exit_code == 2:
+            pytest.skip('TLS backend does not support public key pinning')
+        assert matched.exit_code == 0, matched.dump_logs()
+        mismatch = curl.http_get(url=url, alpn_proto='http/1.1', extra_args=[
+            '--insecure', '--pinnedpubkey', str(bad)
+        ])
+        assert mismatch.exit_code == 90, mismatch.dump_logs()
+
+    def test_17_20b_changed_pin_is_not_reused(self, env: Env, httpd):
+        creds = env.get_credentials(env.domain1)
+        assert creds
+        url = f'https://{env.domain1}:{env.https_port}/curltest/sslinfo'
+        args = [env.curl, '-q', '-sS', '--noproxy', '*', '--insecure',
+                '--resolve', f'{env.domain1}:{env.https_port}:127.0.0.1',
+                '--pinnedpubkey', f'sha256//{creds.pub_sha256_b64()}']
+        probe = subprocess.run([*args, url], capture_output=True, timeout=10)
+        if probe.returncode == 2:
+            pytest.skip('TLS backend does not support public key pinning')
+        assert probe.returncode == 0, probe.stderr
+        changed = subprocess.run([*args, url, '--next', '--noproxy', '*', '--insecure',
+                                  '--resolve', f'{env.domain1}:{env.https_port}:127.0.0.1',
+                                  '--pinnedpubkey', 'sha256//ffff', url],
+                                 capture_output=True, timeout=10)
+        assert changed.returncode == 90, changed.stderr
 
     @pytest.mark.skipif(condition=not Env.have_openssl(), reason="needs openssl command")
     def test_17_21_capath_valid(self, env: Env, httpd):
