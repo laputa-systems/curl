@@ -264,6 +264,33 @@ class TestProxy:
             assert r.total_connects == 2
 
     @pytest.mark.skipif(condition=not Env.have_ssl_curl(), reason="curl without SSL")
+    @pytest.mark.skipif(condition=not Env.have_nghttpx(), reason="no nghttpx available")
+    def test_10_09a_origin_and_proxy_pins(self, env: Env, httpd, nghttpx_fwd):
+        origin = env.get_credentials(env.domain1)
+        proxy = env.get_credentials(env.proxy_domain)
+        assert origin and proxy
+        curl = CurlClient(env=env)
+        url = f'https://localhost:{env.https_port}/data.json'
+        proxy_args = curl.get_proxy_args(tunnel=True, proto='http/1.1')
+        origin_pin = f'sha256//{origin.pub_sha256_b64()}'
+        proxy_pin = f'sha256//{proxy.pub_sha256_b64()}'
+
+        def get(origin_key, proxy_key):
+            return curl.http_get(url=url, alpn_proto='http/1.1', extra_args=[
+                *proxy_args, '--insecure', '--proxy-insecure',
+                '--pinnedpubkey', origin_key, '--proxy-pinnedpubkey', proxy_key,
+            ])
+
+        matched = get(origin_pin, proxy_pin)
+        if matched.exit_code == 2:
+            pytest.skip('TLS backend does not support public key pinning')
+        assert matched.exit_code == 0, matched.dump_logs()
+        bad_origin = get('sha256//ffff', proxy_pin)
+        assert bad_origin.exit_code == 90, bad_origin.dump_logs()
+        bad_proxy = get(origin_pin, 'sha256//ffff')
+        assert bad_proxy.exit_code == 90, bad_proxy.dump_logs()
+
+    @pytest.mark.skipif(condition=not Env.have_ssl_curl(), reason="curl without SSL")
     @pytest.mark.parametrize("tunnel", Env.http_h1_h2_protos())
     @pytest.mark.skipif(condition=not Env.have_nghttpx(), reason="no nghttpx available")
     @pytest.mark.skipif(condition=not Env.curl_is_debug(), reason="needs curl debug")
